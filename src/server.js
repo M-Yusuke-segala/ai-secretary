@@ -47,7 +47,6 @@ app.post('/webhook', async (req, res) => {
     for (const event of parsed.events || []) {
       if (event.type === 'message' && event.message.type === 'text' && event.source.type === 'user') {
         const userId = event.source.userId;
-        logger.info('server', `[DEBUG] LINE USER ID: ${userId}`);
         const userMessage = event.message.text;
         const replyToken = event.replyToken;
         dispatch(userId, userMessage, replyToken).catch(err => {
