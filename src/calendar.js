@@ -26,7 +26,9 @@ async function withRetry(fn, maxRetries = 2, delayMs = 3000) {
 
 class GoogleCalendarClient {
   constructor() {
-    this.calendarId = 'primary';
+    this.writeCalendarId = 'primary';
+    const extra = (process.env.GOOGLE_EXTRA_CALENDAR_IDS || '').split(',').filter(Boolean);
+    this.calendarIds = ['primary', ...extra];
   }
 
   async _getCalendar() {
@@ -41,22 +43,24 @@ class GoogleCalendarClient {
       const end = new Date(start);
       end.setDate(end.getDate() + rangeDays);
 
-      const res = await calendar.events.list({
-        calendarId: this.calendarId,
-        timeMin: start.toISOString(),
-        timeMax: end.toISOString(),
-        singleEvents: true,
-        orderBy: 'startTime',
-      });
+      const results = await Promise.all(this.calendarIds.map(calendarId =>
+        calendar.events.list({
+          calendarId,
+          timeMin: start.toISOString(),
+          timeMax: end.toISOString(),
+          singleEvents: true,
+          orderBy: 'startTime',
+        }).then(res => (res?.data?.items || []).map(e => ({
+          id: e.id,
+          title: e.summary || '（タイトルなし）',
+          start: e.start?.dateTime || e.start?.date,
+          end: e.end?.dateTime || e.end?.date,
+          location: e.location || '',
+          description: e.description || '',
+        })))
+      ));
 
-      return (res?.data?.items || []).map(e => ({
-        id: e.id,
-        title: e.summary || '（タイトルなし）',
-        start: e.start?.dateTime || e.start?.date,
-        end: e.end?.dateTime || e.end?.date,
-        location: e.location || '',
-        description: e.description || '',
-      }));
+      return results.flat().sort((a, b) => new Date(a.start) - new Date(b.start));
     });
   }
 
@@ -66,18 +70,22 @@ class GoogleCalendarClient {
       // 境界値（ぴったり終わる/始まる）を重複と判定しないよう1分のバッファを設ける
       const tMin = new Date(new Date(start).getTime() + 60000).toISOString();
       const tMax = new Date(new Date(end).getTime() - 60000).toISOString();
-      const res = await calendar.events.list({
-        calendarId: this.calendarId,
-        timeMin: tMin,
-        timeMax: tMax,
-        singleEvents: true,
-      });
-      return (res?.data?.items || []).map(e => ({
-        id: e.id,
-        title: e.summary || '（タイトルなし）',
-        start: e.start?.dateTime || e.start?.date,
-        end: e.end?.dateTime || e.end?.date,
-      }));
+
+      const results = await Promise.all(this.calendarIds.map(calendarId =>
+        calendar.events.list({
+          calendarId,
+          timeMin: tMin,
+          timeMax: tMax,
+          singleEvents: true,
+        }).then(res => (res?.data?.items || []).map(e => ({
+          id: e.id,
+          title: e.summary || '（タイトルなし）',
+          start: e.start?.dateTime || e.start?.date,
+          end: e.end?.dateTime || e.end?.date,
+        })))
+      ));
+
+      return results.flat();
     });
   }
 
@@ -93,7 +101,7 @@ class GoogleCalendarClient {
     return withRetry(async () => {
       const calendar = await this._getCalendar();
       const res = await calendar.events.insert({
-        calendarId: this.calendarId,
+        calendarId: this.writeCalendarId,
         requestBody: {
           summary: title,
           description,
@@ -129,7 +137,7 @@ class GoogleCalendarClient {
       };
       if (location) requestBody.location = location;
       const res = await calendar.events.insert({
-        calendarId: this.calendarId,
+        calendarId: this.writeCalendarId,
         requestBody,
       });
       return {
@@ -156,27 +164,29 @@ class GoogleCalendarClient {
         : new Date(from.getTime() + 30 * 24 * 60 * 60 * 1000); // 30日間
 
       const calendar = await this._getCalendar();
-      const res = await calendar.events.list({
-        calendarId: this.calendarId,
-        timeMin: from.toISOString(),
-        timeMax: to.toISOString(),
-        singleEvents: true,
-        orderBy: 'startTime',
-        q: keyword, // Google Calendar APIの全文検索
-      });
-      return (res?.data?.items || []).map(e => ({
-        id: e.id,
-        title: e.summary || '（タイトルなし）',
-        start: e.start?.dateTime || e.start?.date,
-        end: e.end?.dateTime || e.end?.date,
-      }));
+      const results = await Promise.all(this.calendarIds.map(calendarId =>
+        calendar.events.list({
+          calendarId,
+          timeMin: from.toISOString(),
+          timeMax: to.toISOString(),
+          singleEvents: true,
+          orderBy: 'startTime',
+          q: keyword,
+        }).then(res => (res?.data?.items || []).map(e => ({
+          id: e.id,
+          title: e.summary || '（タイトルなし）',
+          start: e.start?.dateTime || e.start?.date,
+          end: e.end?.dateTime || e.end?.date,
+        })))
+      ));
+      return results.flat().sort((a, b) => new Date(a.start) - new Date(b.start));
     });
   }
 
   async deleteEvent(eventId) {
     return withRetry(async () => {
       const calendar = await this._getCalendar();
-      await calendar.events.delete({ calendarId: this.calendarId, eventId });
+      await calendar.events.delete({ calendarId: this.writeCalendarId, eventId });
       return { success: true };
     });
   }
@@ -189,7 +199,7 @@ class GoogleCalendarClient {
       if (updates.start) body.start = { dateTime: updates.start, timeZone: 'Asia/Tokyo' };
       if (updates.end)   body.end   = { dateTime: updates.end,   timeZone: 'Asia/Tokyo' };
       const res = await calendar.events.patch({
-        calendarId: this.calendarId,
+        calendarId: this.writeCalendarId,
         eventId,
         requestBody: body,
       });
@@ -211,7 +221,7 @@ class GoogleCalendarClient {
     return withRetry(async () => {
       const calendar = await this._getCalendar();
       const res = await calendar.events.insert({
-        calendarId: this.calendarId,
+        calendarId: this.writeCalendarId,
         requestBody: {
           summary: title,
           description,
