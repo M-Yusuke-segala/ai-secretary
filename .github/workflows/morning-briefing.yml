@@ -77,6 +77,21 @@ jobs:
       - name: ブリーフィングを送信
         run: node src/briefing.js ${{ steps.type.outputs.type }}
 
+      # 死活監視: 成功をRenderサーバーに報告する。
+      # Render側は26時間ハートビートが途絶えるとLINEで警告する（server.js参照）。
+      - name: 死活監視ハートビートを送信
+        env:
+          HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
+          HEARTBEAT_TOKEN: ${{ secrets.HEARTBEAT_TOKEN }}
+        run: |
+          if [ -z "$HEARTBEAT_URL" ]; then
+            echo "::notice::HEARTBEAT_URL が未設定のためハートビート送信をスキップします"
+            exit 0
+          fi
+          curl -fsS -m 30 -X POST "$HEARTBEAT_URL" \
+            -H "Authorization: Bearer $HEARTBEAT_TOKEN" \
+            || echo "::warning::ハートビート送信に失敗しました（ブリーフィング自体は成功）"
+
       - name: リフレッシュ済みトークンをSecretsに書き戻す
         if: always()
         env:
@@ -93,3 +108,18 @@ jobs:
           TOKEN=$(cat tokens/google_token.json)
           gh secret set RENDER_GOOGLE_TOKEN_JSON --body "$TOKEN" --repo ${{ github.repository }}
           echo "✅ RENDER_GOOGLE_TOKEN_JSON を GitHub Secrets に書き戻しました"
+
+      # 死活監視: ワークフローが失敗したら、その事実をLINEで即時通知する。
+      # 「沈黙＝正常」をやめ、失敗を必ずユーザーに見せる。
+      - name: 失敗をLINEに通知
+        if: failure()
+        env:
+          LINE_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_TO: ${{ secrets.LINE_USER_ID }}
+        run: |
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          curl -sS -m 30 -X POST https://api.line.me/v2/bot/message/push \
+            -H "Authorization: Bearer $LINE_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d "{\"to\":\"$LINE_TO\",\"messages\":[{\"type\":\"text\",\"text\":\"🚨 ブリーフィングの自動実行が失敗しました\\n\\n詳細ログ:\\n$RUN_URL\"}]}" \
+            || echo "::warning::LINE失敗通知の送信にも失敗しました"

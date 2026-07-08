@@ -42,3 +42,17 @@ jobs:
 
       - name: リマインダーを実行
         run: node src/invoice_reminder.js
+
+      # 死活監視: ワークフローが失敗したら、その事実をLINEで即時通知する
+      - name: 失敗をLINEに通知
+        if: failure()
+        env:
+          LINE_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_TO: ${{ secrets.LINE_USER_ID }}
+        run: |
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          curl -sS -m 30 -X POST https://api.line.me/v2/bot/message/push \
+            -H "Authorization: Bearer $LINE_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d "{\"to\":\"$LINE_TO\",\"messages\":[{\"type\":\"text\",\"text\":\"🚨 請求書リマインダーの自動実行が失敗しました\\n\\n詳細ログ:\\n$RUN_URL\"}]}" \
+            || echo "::warning::LINE失敗通知の送信にも失敗しました"

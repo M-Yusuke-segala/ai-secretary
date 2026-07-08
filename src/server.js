@@ -60,15 +60,76 @@ app.post('/webhook', async (req, res) => {
 });
 
 // ============================================================
+// 死活監視（dead-man's switch）
+//
+// GitHub Actionsのブリーフィングは成功時に POST /heartbeat/briefing を叩く。
+// ハートビートが26時間途絶えたら、LINEで警告をプッシュする。
+// GitHubは60日間コミットがないリポジトリのscheduleを自動無効化するため、
+// 「ブリーフィングが黙って止まる」事故をここで検知する。
+//
+// 有効化: Render側に HEARTBEAT_TOKEN、GitHub Secretsに
+// HEARTBEAT_URL（https://<app>.onrender.com/heartbeat/briefing）と
+// HEARTBEAT_TOKEN（同じ値）を設定する。
+// HEARTBEAT_TOKEN 未設定時はこの監視は無効（誤警報防止）。
+// ============================================================
+const HEARTBEAT_STALE_MS = 26 * 60 * 60 * 1000; // 朝+夜の2回/日 → 26時間無音で異常
+const HEARTBEAT_WARN_INTERVAL_MS = 24 * 60 * 60 * 1000; // 警告は1日1回まで
+const heartbeat = {
+  enabled: !!process.env.HEARTBEAT_TOKEN,
+  lastSeenAt: Date.now(), // サーバー起動時点から計測開始（再起動直後の誤警報防止）
+  lastWarnedAt: 0,
+};
+
+app.post('/heartbeat/briefing', (req, res) => {
+  if (!heartbeat.enabled) {
+    return res.status(503).json({ error: 'HEARTBEAT_TOKEN未設定のため無効です' });
+  }
+  if (req.headers.authorization !== `Bearer ${process.env.HEARTBEAT_TOKEN}`) {
+    logger.warn('server', 'heartbeat: 認証失敗');
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+  heartbeat.lastSeenAt = Date.now();
+  heartbeat.lastWarnedAt = 0;
+  logger.info('server', 'ブリーフィングのハートビートを受信');
+  res.status(200).json({ ok: true });
+});
+
+function checkHeartbeat() {
+  if (!heartbeat.enabled) return;
+  const silentMs = Date.now() - heartbeat.lastSeenAt;
+  if (silentMs < HEARTBEAT_STALE_MS) return;
+  if (Date.now() - heartbeat.lastWarnedAt < HEARTBEAT_WARN_INTERVAL_MS) return;
+  heartbeat.lastWarnedAt = Date.now();
+
+  const silentHours = Math.floor(silentMs / 3600000);
+  logger.error('server', `ブリーフィングのハートビートが${silentHours}時間途絶えています`);
+  lineClient.pushMessage(
+    `🚨 死活監視アラート\n\n` +
+    `ブリーフィングの成功報告が${silentHours}時間届いていません。\n` +
+    `GitHub Actionsのスケジュールが停止している可能性があります。\n\n` +
+    `確認手順:\n` +
+    `1. GitHubリポジトリの Actions タブを開く\n` +
+    `2. 無効化の警告バナーがあれば「Enable workflow」を押す\n` +
+    `（60日間コミットがないとGitHubがscheduleを自動停止します）\n` +
+    `3. 直近の実行ログに失敗があれば内容を確認`
+  ).catch(err => logger.error('server', '死活監視アラートの送信に失敗', { error: err.message }));
+}
+
+// ============================================================
 // GET /health — UptimeRobot用ヘルスチェック
 // ※ このエンドポイントをUptimeRobotが5分おきに叩くことで、
 //   Render無料プランのスリープを防止する仕組みになっている。
+//   同時にブリーフィングの死活監視チェックもここで駆動する。
 // ============================================================
 app.get('/health', (req, res) => {
+  checkHeartbeat();
   res.status(200).json({
     status: 'ok',
     timestamp: new Date().toISOString(),
     uptime_seconds: Math.floor((Date.now() - startTime) / 1000),
+    briefing_heartbeat: heartbeat.enabled
+      ? { last_seen: new Date(heartbeat.lastSeenAt).toISOString() }
+      : 'disabled',
     message: 'AI秘書 稼働中',
   });
 });
