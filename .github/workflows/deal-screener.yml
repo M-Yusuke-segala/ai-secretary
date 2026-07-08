@@ -1,0 +1,71 @@
+# ================================================================
+# AI秘書 — 物件ディールスクリーナー（毎日 JST 12:00）
+#
+# 直近24時間の物件紹介メール（健美家・LIFULL等）をClaudeで審査し、
+# 投資基準に合う物件のダイジェストをLINEにプッシュする。
+#
+# 任意のGitHub Secrets:
+#   SCREENER_CRITERIA : 投資基準（自由記述。未設定時は既定基準）
+#   SCREENER_TOP_N    : 紹介する最大件数（既定3）
+# ================================================================
+
+name: 物件スクリーナー（毎日12時 JST）
+
+on:
+  schedule:
+    - cron: '0 3 * * *'   # UTC 3:00 = JST 12:00
+  workflow_dispatch:
+
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - run: npm ci
+
+      - name: 環境変数を設定
+        run: |
+          echo "LINE_CHANNEL_ACCESS_TOKEN=${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}" >> .env
+          echo "LINE_CHANNEL_SECRET=${{ secrets.LINE_CHANNEL_SECRET }}" >> .env
+          echo "LINE_USER_ID=${{ secrets.LINE_USER_ID }}" >> .env
+          echo "ANTHROPIC_API_KEY=${{ secrets.ANTHROPIC_API_KEY }}" >> .env
+          echo "GOOGLE_CLIENT_ID=${{ secrets.GOOGLE_CLIENT_ID }}" >> .env
+          echo "GOOGLE_CLIENT_SECRET=${{ secrets.GOOGLE_CLIENT_SECRET }}" >> .env
+          echo "SCREENER_TOP_N=${{ secrets.SCREENER_TOP_N }}" >> .env
+          {
+            echo "SCREENER_CRITERIA<<CRITERIA_EOF"
+            echo "${{ secrets.SCREENER_CRITERIA }}"
+            echo "CRITERIA_EOF"
+          } >> "$GITHUB_ENV"
+
+      - name: Googleトークンをファイルに書き込む
+        env:
+          TOKEN_JSON: ${{ secrets.RENDER_GOOGLE_TOKEN_JSON }}
+        run: |
+          mkdir -p tokens
+          echo "$TOKEN_JSON" > tokens/google_token.json
+
+      - name: スクリーニングを実行
+        run: node src/deal_screener.js
+
+      # 死活監視: ワークフローが失敗したら、その事実をLINEで即時通知する
+      - name: 失敗をLINEに通知
+        if: failure()
+        env:
+          LINE_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_TO: ${{ secrets.LINE_USER_ID }}
+        run: |
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          curl -sS -m 30 -X POST https://api.line.me/v2/bot/message/push \
+            -H "Authorization: Bearer $LINE_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d "{\"to\":\"$LINE_TO\",\"messages\":[{\"type\":\"text\",\"text\":\"🚨 物件スクリーナーの自動実行が失敗しました\\n\\n詳細ログ:\\n$RUN_URL\"}]}" \
+            || echo "::warning::LINE失敗通知の送信にも失敗しました"
