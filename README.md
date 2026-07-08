@@ -16,7 +16,9 @@ Claude（Anthropic）が意図を解釈し、毎朝8時・夜20時に自動で�
 | 「TODOに提案書作成を追加して、期限金曜」 | TODO登録→完了通知 |
 | 「今日のTODO見せて」 | 未完了タスク一覧表示 |
 | 「清算書のFREEに入力をtodoに入れて」 | 自然な語順でのTODO追加 |
+| 「物件スクリーニングして」 | 直近24時間の物件紹介メールをAIが審査してダイジェスト返信 |
 | 毎朝8時・夜20時（自動） | 予定・未読メール・TODOをプッシュ通知 |
+| 毎日12時（自動） | 物件紹介メールを投資基準で審査して有望物件だけ通知 |
 
 ---
 
@@ -28,14 +30,35 @@ LINE アプリ
 LINE Messaging API (Webhook)
     ↓
 Render.com (Express サーバー)
-    ├── dispatcher.js  ← Claude APIで意図解釈・ルーティング
-    ├── calendar.js    ← Google Calendar API
-    ├── gmail.js       ← Gmail API
-    └── todo.js        ← TODOメモリ管理
+    ├── dispatcher.js  ← セッション管理・連打防止（薄いレイヤー）
+    ├── agent.js       ← Claudeのtool useループ（意図解釈・実行・返信生成）
+    │     ├── calendar.js       ← Google Calendar API
+    │     ├── gmail.js          ← Gmail API
+    │     ├── todo.js           ← Google Tasks API
+    │     └── deal_screener.js  ← 物件メールのAI審査
+    └── /heartbeat/briefing ← 死活監視（ブリーフィング成功報告の受け口）
 
 GitHub Actions (cron)
-    └── briefing.js    ← 朝8時・夜20時の自動ブリーフィング
+    ├── briefing.js       ← 朝8時・夜20時の自動ブリーフィング（成功時にハートビート送信）
+    └── deal_screener.js  ← 毎日12時の物件スクリーニング
 ```
+
+### 設計方針: 正規表現ルーティングは使わない
+
+旧実装はClaudeの意図分類の前後に正規表現の分岐を重ねており、誤ルーティング
+バグ（「TODO出して」がカレンダーになる等）の温床でした。現在は意図解釈・
+パラメータ抽出・返信文生成をすべてClaudeのtool useに一本化し、コード側は
+「ツールの実装」と「破壊的操作のガード（削除・送信・変更は confirmed:true 必須）」
+だけを持ちます。
+
+### 死活監視（dead-man's switch）
+
+「自動通知が黙って止まる」事故を検知するための二段構えです。
+
+1. **失敗の通知**: 各ワークフローは失敗時にLINEへ即時プッシュ
+2. **沈黙の検知**: ブリーフィング成功時にRenderの `/heartbeat/briefing` へ報告。
+   26時間報告がないとRenderがLINEへ警告（GitHubは60日間コミットがない
+   リポジトリのscheduleを自動停止するため、この検知が必須）
 
 ---
 
@@ -156,6 +179,20 @@ GitHubリポジトリの「Settings → Secrets and variables → Actions」で�
 
 > `GH_PAT` は「Settings → Developer settings → Personal access tokens → Fine-grained tokens」で作成。スコープに `secrets: write` を付与。
 
+任意（死活監視・物件スクリーナー用）:
+
+| Secret名 | 値 |
+|---|---|
+| `HEARTBEAT_URL` | `https://<RenderのURL>/heartbeat/briefing` |
+| `HEARTBEAT_TOKEN` | 任意のランダム文字列（Render側にも同じ値を設定） |
+| `SCREENER_CRITERIA` | 物件の投資基準（自由記述。未設定時は既定基準） |
+| `SCREENER_TOP_N` | スクリーナーが紹介する最大件数（既定3） |
+
+> ⚠️ **GitHubは60日間コミットがないリポジトリのscheduled workflowを自動停止します。**
+> Actionsタブに「This scheduled workflow is disabled」と出ていたら「Enable workflow」を
+> 押してください。死活監視（`HEARTBEAT_URL`/`HEARTBEAT_TOKEN`）を設定しておくと、
+> この停止が起きたときにLINEへ警告が届きます。
+
 ---
 
 ### Step 9 — 動作確認
@@ -185,6 +222,9 @@ GOOGLE_CLIENT_ID=            # Google OAuth クライアントID
 GOOGLE_CLIENT_SECRET=        # Google OAuth シークレット
 GOOGLE_REDIRECT_URI=http://localhost:3000/oauth/callback
 RENDER_GOOGLE_TOKEN_JSON=    # google_token.json の中身（Render用）
+HEARTBEAT_TOKEN=             # 死活監視の共有シークレット（Render用・任意）
+SCREENER_CRITERIA=           # 物件スクリーナーの投資基準（任意）
+SCREENER_TOP_N=3             # スクリーナーの紹介件数（任意）
 ```
 
 ---
@@ -194,19 +234,24 @@ RENDER_GOOGLE_TOKEN_JSON=    # google_token.json の中身（Render用）
 ```
 ai-secretary/
 ├── src/
-│   ├── server.js          — Expressサーバー (GET /health, POST /webhook)
-│   ├── dispatcher.js      — メッセージルーティング（直接パス + AI解析）
-│   ├── ai.js              — Claude APIによる意図解析
+│   ├── server.js          — Expressサーバー (GET /health, POST /webhook, POST /heartbeat/briefing)
+│   ├── dispatcher.js      — セッション管理・連打防止（薄いレイヤー）
+│   ├── agent.js           — Claude tool useループ（意図解釈・ツール実行・返信生成）
+│   ├── ai.js              — Claude APIクライアント（共通ラッパー）
 │   ├── calendar.js        — Google Calendar APIラッパー
 │   ├── gmail.js           — Gmail APIラッパー
-│   ├── todo.js            — TODOメモリ管理
+│   ├── todo.js            — Google Tasks APIラッパー
 │   ├── line.js            — LINE Messaging APIラッパー
 │   ├── briefing.js        — 朝夜ブリーフィング生成
+│   ├── deal_screener.js   — 物件メールのAI審査・ダイジェスト生成
 │   └── lib/
 │       ├── google_auth.js — OAuth2トークン管理・自動リフレッシュ
+│       ├── real_estate_filter.js — 物件メール判定クエリ（一元管理）
 │       └── logger.js      — ロガー
 ├── .github/workflows/
-│   └── morning-briefing.yml  — 朝8時・夜20時の自動実行
+│   ├── morning-briefing.yml  — 朝8時・夜20時の自動実行
+│   ├── deal-screener.yml     — 毎日12時の物件スクリーニング
+│   └── invoice-reminder.yml  — 請求書リマインダー
 ├── tools/
 │   ├── setup.js           — Google OAuth初期設定（ローカルで1回実行）
 │   └── test_line.js       — LINE送信テスト
@@ -237,7 +282,13 @@ UptimeRobotの設定（Step 7）を確認してください。`/health` エン�
 
 ### 朝の通知が来ない
 
-GitHub Actions の「Actions」タブで実行ログを確認してください。`RENDER_GOOGLE_TOKEN_JSON` が最新のトークンになっているか確認してください。
+1. **GitHub Actions の「Actions」タブを確認** — 「This scheduled workflow is disabled」の
+   バナーが出ていたら「Enable workflow」を押してください。GitHubは**60日間コミットがない
+   リポジトリのscheduleを自動停止**します（最も多い原因です）
+2. 実行履歴が0件の場合、スケジュールが一度も動いていません。`workflow_dispatch`（Run workflow
+   ボタン）で手動実行して疎通を確認してください
+3. 実行ログに失敗がある場合は `RENDER_GOOGLE_TOKEN_JSON` が最新か確認してください
+4. `HEARTBEAT_URL` / `HEARTBEAT_TOKEN` を設定しておくと、この「沈黙」をLINEで検知できます
 
 ---
 
